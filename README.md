@@ -8,9 +8,9 @@ OpenStreetMap data, and can push field-verified cameras back to OpenStreetMap.
 
 ```
 frontend/   Static map + report form (MapLibre GL, no build step)        -> S3 + CloudFront
-backend/    Django 5/6 + GeoDjango + DRF: API, admin review queue, photos -> ECS Fargate
+backend/    Django 5/6 + GeoDjango + DRF: API, admin review queue, photos -> one EC2 instance
 lambdas/    Python 3.13 scheduled jobs (sync city data, sync OSM, publish GeoJSON, push OSM)
-infra/      AWS CDK (Python): VPC, RDS PostGIS, S3, CloudFront, ALB, Fargate, Lambdas, schedules
+infra/      AWS CDK (Python): VPC, RDS PostGIS, S3, CloudFront, web instance, Lambdas, schedules
 ```
 
 ## How data flows
@@ -84,7 +84,7 @@ CI runs all three plus a Docker build (`.github/workflows/ci.yml`).
 | GET | `/api/cameras/` | GeoJSON of vetted cameras. Filters: `camera_type=a,b`, `facial_recognition=true`, `has_photos=true`, `bbox=w,s,e,n` |
 | GET | `/api/cameras/<uuid>/` | One feature |
 | POST | `/api/reports/` | Multipart public report. Throttled (`REPORT_THROTTLE_RATE`, default 10/hour/IP), honeypot field `website`, bbox check |
-| GET | `/healthz/` | DB check, used by the ALB |
+| GET | `/healthz/` | DB check, used by the web instance's boot check |
 
 Camera types: `project_nola`, `nopd`, `traffic`, `alpr`, `private`, `unknown`.
 
@@ -94,8 +94,9 @@ See `infra/README.md`. Short version: build the Lambda zips (`lambdas/build.sh`)
 `cdk deploy --all`, run the migrate and createsuperuser one-off tasks, upload `frontend/` to
 the site bucket, set the OSM token secret when you are ready to push.
 
-Estimated cost is roughly $45/month: RDS t4g.micro, one Fargate task, an ALB, a t4g.nano NAT
-instance. Lambdas, S3, and CloudFront are effectively free at this scale.
+Estimated cost is roughly $39/month: RDS t4g.micro, a t4g.micro web instance, a t4g.micro NAT
+instance, and their two public IPv4 addresses. Lambdas, S3, and CloudFront are effectively free
+at this scale.
 
 ## Configuration
 

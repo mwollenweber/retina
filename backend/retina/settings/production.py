@@ -3,16 +3,19 @@ from .base import env, env_bool
 
 DEBUG = env_bool("DJANGO_DEBUG", False)
 
-# Behind CloudFront -> ALB (HTTP). Trust the forwarded proto so Django builds https URLs.
+# Behind CloudFront (HTTP to the origin). Trust the forwarded proto so Django builds https URLs.
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 USE_X_FORWARDED_HOST = True
 SESSION_COOKIE_SECURE = True
 CSRF_COOKIE_SECURE = True
-SECURE_SSL_REDIRECT = False  # CloudFront enforces HTTPS; the ALB health check is plain HTTP.
+SECURE_SSL_REDIRECT = False  # CloudFront enforces HTTPS; the origin health check is plain HTTP.
 
-# Throttles key on the client IP. CloudFront and the ALB each append one address
-# to X-Forwarded-For, so the client is second from the right; anything further
-# left is whatever the sender typed and must not pick the throttle bucket.
+# Throttles key on the client IP. Every proxy in front of gunicorn appends one
+# address to X-Forwarded-For, so the client is NUM_PROXIES from the right;
+# anything further left is whatever the sender typed and must not pick the
+# throttle bucket. The web instance sits directly behind CloudFront and sets
+# NUM_PROXIES=1 (infra/stacks/web.py). The default of 2 matches CloudFront
+# plus a load balancer.
 REST_FRAMEWORK["NUM_PROXIES"] = int(env("NUM_PROXIES", "2"))  # noqa: F405
 
 # Photos go to S3 and are served through CloudFront at MEDIA_URL.

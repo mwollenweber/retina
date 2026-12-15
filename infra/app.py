@@ -8,10 +8,11 @@ Stack graph (arrows = depends on):
          |                |               +------------+
          +----------------+--------------------------- +
 
-- NetworkStack: VPC (NAT instance), ALB + security groups shared by the others.
+- NetworkStack: VPC (NAT instance), the web Elastic IP + security groups shared
+                by the others.
 - DataStack:    RDS Postgres, S3 media/site buckets, CloudFront.
 - JobsStack:    scheduled Lambdas (incl. publish_geojson, which AppStack invokes).
-- AppStack:     Django on Fargate behind the ALB.
+- AppStack:     Django on one EC2 instance; ECS task definition for one-off jobs.
 
 Synth needs no AWS credentials: nothing uses `from_lookup`, and with no
 account in the environment the VPC's AZ validation doesn't look anything up.
@@ -36,30 +37,53 @@ from stacks.network import NetworkStack
 from stacks.web import AppStack
 
 LOCAL_CONTEXT = Path(__file__).parent / "deploy.local.json"
-if LOCAL_CONTEXT.exists():
-    local_context = json.loads(LOCAL_CONTEXT.read_text())
-else:
-    # Deploying without it would drop the custom domains and the sheet schedule.
-    print(f"note: {LOCAL_CONTEXT.name} not found; synthesizing without deployment-specific context", file=sys.stderr)
-    local_context = {}
 
-app = cdk.App(context=local_context)
 
-env = cdk.Environment(
-    account=os.environ.get("CDK_DEFAULT_ACCOUNT"),
-    region=os.environ.get("CDK_DEFAULT_REGION", "us-east-1"),
-)
+def build_app(context: dict | None = None) -> cdk.App:
+    """Define the four Retina stacks.
 
-network = NetworkStack(app, "RetinaNetwork", env=env)
-data = DataStack(app, "RetinaData", network=network, env=env)
-jobs = JobsStack(app, "RetinaJobs", network=network, data=data, env=env)
-web = AppStack(app, "RetinaApp", network=network, data=data, jobs=jobs, env=env)
+    Args:
+        context: Extra CDK context, merged under any `-c key=value` given on
+            the command line. The CLI entry point passes deploy.local.json.
 
-# Cross-stack references already imply these, but make the order explicit.
-data.add_stack_dependency(network)
-jobs.add_stack_dependency(data)
-web.add_stack_dependency(jobs)
+    Returns:
+        The app, not yet synthesized.
+    """
+    app = cdk.App(context=context or {})
 
-cdk.Tags.of(app).add("Project", "retina")
+    env = cdk.Environment(
+        account=os.environ.get("CDK_DEFAULT_ACCOUNT"),
+        region=os.environ.get("CDK_DEFAULT_REGION", "us-east-1"),
+    )
 
-app.synth()
+    network = NetworkStack(app, "RetinaNetwork", env=env)
+    data = DataStack(app, "RetinaData", network=network, env=env)
+    jobs = JobsStack(app, "RetinaJobs", network=network, data=data, env=env)
+    web = AppStack(app, "RetinaApp", network=network, data=data, jobs=jobs, env=env)
+
+    # Cross-stack references already imply these, but make the order explicit.
+    data.add_stack_dependency(network)
+    jobs.add_stack_dependency(data)
+    web.add_stack_dependency(jobs)
+
+    cdk.Tags.of(app).add("Project", "retina")
+    return app
+
+
+def main() -> None:
+    """Synthesize the app with the local deployment context, if present."""
+    if LOCAL_CONTEXT.exists():
+        local_context = json.loads(LOCAL_CONTEXT.read_text())
+    else:
+        # Deploying without it would drop the custom domains and the sheet schedule.
+        print(
+            f"note: {LOCAL_CONTEXT.name} not found;"
+            " synthesizing without deployment-specific context",
+            file=sys.stderr,
+        )
+        local_context = {}
+    build_app(local_context).synth()
+
+
+if __name__ == "__main__":
+    main()

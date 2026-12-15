@@ -1,18 +1,27 @@
-"""NetworkStack: VPC, NAT instance, shared security groups, and the ALB.
+"""NetworkStack: VPC, NAT instance, shared security groups, and the web origin address.
 
-Why the ALB lives here and not in AppStack
-------------------------------------------
-CloudFront (DataStack) needs the ALB's DNS name as an origin, while the Fargate
-service (AppStack) needs the CloudFront domain, the buckets and the DB secret
-from DataStack. Keeping the ALB in AppStack would make DataStack and AppStack
-depend on each other (a CloudFormation cycle). So the load balancer, its HTTP
-listener and the security groups that other stacks reference are created here
-in the base stack. AppStack only adds a target group and a listener rule.
+Why the web Elastic IP lives here and not in AppStack
+-----------------------------------------------------
+CloudFront (DataStack) needs a DNS name for the Django origin, while the web
+instance (AppStack) needs the CloudFront domain, the buckets and the DB secret
+from DataStack. Creating the address in AppStack would make DataStack and
+AppStack depend on each other (a CloudFormation cycle). So the Elastic IP and
+the security groups that other stacks reference are created here in the base
+stack. AppStack launches the instance and associates the address with it.
 
-Likewise the Fargate task SG and the Lambda SG are created here so that
-DataStack can open 5432 to them without depending on AppStack/JobsStack.
+Likewise the app SG and the Lambda SG are created here so that DataStack can
+open 5432 to them without depending on AppStack/JobsStack.
+
+Legacy ALB (`-c legacyAlb=true`)
+--------------------------------
+Until this change Django ran on Fargate behind an ALB created in this stack.
+CloudFormation refuses to delete an export that another stack still imports,
+so the ALB cannot disappear in the same deploy that moves its consumers off
+it. The `legacyAlb` context flag keeps the ALB, its listener and its security
+group exactly as they were, for the staged cutover described in
+infra/README.md. Remove the flag and the code behind it once that is done.
 """
-from aws_cdk import CfnOutput, Duration, Stack, Token
+from aws_cdk import CfnOutput, Duration, Fn, Stack, Token
 from aws_cdk import aws_ec2 as ec2
 from aws_cdk import aws_elasticloadbalancingv2 as elbv2
 from constructs import Construct
@@ -29,6 +38,52 @@ APP_PORT = 8000
 # cdk.json). We use a context value instead of `PrefixList.from_lookup` so that
 # `cdk synth` works without AWS credentials.
 DEFAULT_CLOUDFRONT_PREFIX_LIST_ID = "pl-3b927c52"
+
+
+def is_legacy_alb(scope: Construct) -> bool:
+    """Return whether the staged-cutover flag `legacyAlb` is set.
+
+    Args:
+        scope: Any construct in the app; the flag is read from its context.
+
+    Returns:
+        True when `-c legacyAlb=true` (or a JSON true) was supplied.
+    """
+    return str(scope.node.try_get_context("legacyAlb") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def ec2_public_dns_name(public_ip: str, region: str) -> str:
+    """Build the public DNS name EC2 assigns to a public IPv4 address.
+
+    CloudFront custom origins must be DNS names, not IP addresses. EC2
+    publishes `ec2-a-b-c-d.<suffix>` for every public address, where the
+    suffix is `compute-1.amazonaws.com` in us-east-1 and
+    `<region>.compute.amazonaws.com` elsewhere.
+
+    Args:
+        public_ip: The address, usually an unresolved Elastic IP attribute.
+        region: A concrete region name such as "us-east-1".
+
+    Returns:
+        The DNS name, as a token-bearing string when `public_ip` is a token.
+
+    Raises:
+        ValueError: If `region` is an unresolved token.
+    """
+    if Token.is_unresolved(region):
+        raise ValueError("the web origin DNS name needs a concrete region")
+    suffix = (
+        "compute-1.amazonaws.com"
+        if region == "us-east-1"
+        else f"{region}.compute.amazonaws.com"
+    )
+    dashed = Fn.join("-", Fn.split(".", public_ip, 4))
+    return Fn.join("", ["ec2-", dashed, ".", suffix])
 
 
 class NetworkStack(Stack):
@@ -104,28 +159,15 @@ class NetworkStack(Stack):
         # ------------------------------------------------------------------
         # Security groups shared across stacks.
         # ------------------------------------------------------------------
-        self.alb_sg = ec2.SecurityGroup(
-            self,
-            "AlbSg",
-            vpc=self.vpc,
-            description="retina ALB (ingress only from CloudFront origin-facing IPs)",
-            allow_all_outbound=True,
-        )
         cf_prefix_list_id = (
             self.node.try_get_context("cloudfrontPrefixListId")
             or DEFAULT_CLOUDFRONT_PREFIX_LIST_ID
         )
-        # Only CloudFront can reach the ALB. This is what keeps the HTTP-only
-        # listener acceptable: the public internet cannot hit port 80 directly.
-        # PRODUCTION TODO: add an HTTPS (443) listener with an ACM cert and
-        # switch the CloudFront origin to HTTPS so traffic between CloudFront
-        # and the ALB is encrypted as well (see data.py, `alb_origin`).
-        self.alb_sg.add_ingress_rule(
-            ec2.Peer.prefix_list(cf_prefix_list_id),
-            ec2.Port.tcp(80),
-            "CloudFront origin-facing to ALB HTTP",
-        )
 
+        # Used by the web instance and by the one-off ECS tasks (migrate,
+        # import_sheet). The description is immutable in EC2: changing it
+        # would replace the group and the RDS ingress rule that points at it,
+        # so it keeps its Fargate-era wording.
         self.app_sg = ec2.SecurityGroup(
             self,
             "AppSg",
@@ -133,8 +175,17 @@ class NetworkStack(Stack):
             description="retina Django Fargate tasks",
             allow_all_outbound=True,
         )
+        # Only CloudFront can reach gunicorn. This is what keeps the plain
+        # HTTP origin acceptable: the public internet cannot hit the port
+        # directly. The managed prefix list counts as 55 rules against the
+        # default quota of 60 per security group.
+        # PRODUCTION TODO: terminate TLS on the instance (or move to a
+        # CloudFront VPC origin) so the CloudFront-to-origin hop is encrypted
+        # as well (see data.py, `django_origin`).
         self.app_sg.add_ingress_rule(
-            self.alb_sg, ec2.Port.tcp(APP_PORT), "ALB to Django"
+            ec2.Peer.prefix_list(cf_prefix_list_id),
+            ec2.Port.tcp(APP_PORT),
+            "CloudFront origin-facing to Django",
         )
 
         self.lambda_sg = ec2.SecurityGroup(
@@ -146,15 +197,73 @@ class NetworkStack(Stack):
         )
 
         # ------------------------------------------------------------------
-        # Internet-facing ALB. Single HTTP listener; its default action is a
-        # 503 until AppStack attaches the Django target group via a rule.
+        # Stable public address for the web instance. CloudFront reaches the
+        # instance through this address's EC2 public DNS name, so replacing
+        # the instance (new image, new AMI) never changes the origin.
         # ------------------------------------------------------------------
+        self.web_eip = ec2.CfnEIP(self, "WebEip", domain="vpc")
+        self.web_origin_domain = ec2_public_dns_name(
+            self.web_eip.attr_public_ip, self.region
+        )
+        # Exported even while `legacyAlb` keeps CloudFront on the ALB, so the
+        # cutover can deploy DataStack on its own afterwards (it imports this).
+        self.export_value(self.web_eip.attr_public_ip)
+
+        # ------------------------------------------------------------------
+        # Legacy internet-facing ALB, kept only while `legacyAlb` is set.
+        # ------------------------------------------------------------------
+        self.alb: elbv2.ApplicationLoadBalancer | None = None
+        self.http_listener: elbv2.ApplicationListener | None = None
+        if is_legacy_alb(self):
+            self._add_legacy_alb(cf_prefix_list_id)
+
+        CfnOutput(self, "VpcId", value=self.vpc.vpc_id)
+        CfnOutput(self, "WebOriginDomain", value=self.web_origin_domain)
+        CfnOutput(self, "WebPublicIp", value=self.web_eip.attr_public_ip)
+        if self.alb is not None:
+            CfnOutput(self, "AlbDnsName", value=self.alb.load_balancer_dns_name)
+        CfnOutput(
+            self,
+            "PrivateSubnetIds",
+            value=",".join(s.subnet_id for s in self.vpc.private_subnets),
+        )
+
+    @property
+    def legacy_alb(self) -> bool:
+        """Whether this stack still carries the pre-migration ALB."""
+        return self.alb is not None
+
+    def _add_legacy_alb(self, cf_prefix_list_id: str) -> None:
+        """Create the pre-migration ALB, listener and security group.
+
+        Construct ids and properties match the original stack so that an
+        existing deployment sees no change to these resources.
+
+        Args:
+            cf_prefix_list_id: CloudFront origin-facing managed prefix list.
+        """
+        alb_sg = ec2.SecurityGroup(
+            self,
+            "AlbSg",
+            vpc=self.vpc,
+            description="retina ALB (ingress only from CloudFront origin-facing IPs)",
+            allow_all_outbound=True,
+        )
+        alb_sg.add_ingress_rule(
+            ec2.Peer.prefix_list(cf_prefix_list_id),
+            ec2.Port.tcp(80),
+            "CloudFront origin-facing to ALB HTTP",
+        )
+        self.app_sg.add_ingress_rule(alb_sg, ec2.Port.tcp(APP_PORT), "ALB to Django")
+
+        # Single HTTP listener; its default action is a 503 until AppStack
+        # attaches the Django target group via a rule.
         self.alb = elbv2.ApplicationLoadBalancer(
             self,
             "Alb",
             vpc=self.vpc,
             internet_facing=True,
-            security_group=self.alb_sg,
+            security_group=alb_sg,
             vpc_subnets=ec2.SubnetSelection(subnet_type=ec2.SubnetType.PUBLIC),
             idle_timeout=Duration.seconds(60),
             drop_invalid_header_fields=True,
@@ -167,12 +276,4 @@ class NetworkStack(Stack):
             default_action=elbv2.ListenerAction.fixed_response(
                 503, content_type="text/plain", message_body="retina: no target"
             ),
-        )
-
-        CfnOutput(self, "VpcId", value=self.vpc.vpc_id)
-        CfnOutput(self, "AlbDnsName", value=self.alb.load_balancer_dns_name)
-        CfnOutput(
-            self,
-            "PrivateSubnetIds",
-            value=",".join(s.subnet_id for s in self.vpc.private_subnets),
         )
