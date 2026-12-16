@@ -114,7 +114,7 @@ if step 1 ships a new backend image:
 # 1. Add the Elastic IP and the web instance next to the ALB. CloudFront still
 #    sends Django traffic to the ALB. The deploy only succeeds if the instance
 #    passes /healthz/ (database included).
-cdk deploy --all -c legacyAlb=true
+cdk deploy RetinaNetwork RetinaApp --exclusively -c legacyAlb=true
 
 #    Before step 2, check the origin name CloudFront will use: it must
 #    resolve to the WebPublicIp output.
@@ -138,6 +138,13 @@ cdk deploy RetinaNetwork --exclusively
 
 `cdk deploy --all` without the flag cannot replace steps 2 and 3: it updates
 `RetinaNetwork` first and fails on the exports that are still imported.
+
+No step touches `RetinaJobs`, and the stack names are spelled out on purpose.
+If you run the cutover from a fresh checkout or worktree, `lambdas/build/` is
+empty there, and `cdk deploy --all` would replace the live Lambdas with the
+inline placeholder (see "Bootstrap, synth, deploy"). Copy `deploy.local.json`
+into that checkout's `infra/` first; without it the deploy drops the custom
+domains and the sheet import.
 
 To back out before step 3, rerun step 1; CloudFront returns to the ALB and the
 Fargate service is recreated. After step 3, delete the `legacyAlb` code paths
