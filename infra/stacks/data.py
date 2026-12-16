@@ -8,7 +8,7 @@ from aws_cdk import aws_rds as rds
 from aws_cdk import aws_s3 as s3
 from constructs import Construct
 
-from .network import NetworkStack
+from .network import APP_PORT, NetworkStack
 
 DATA_KEY = "data/cameras.geojson"
 
@@ -59,7 +59,9 @@ class DataStack(Stack):
         self.db_secret = self.db.secret  # keys: username,password,host,port,dbname
         assert self.db_secret is not None
 
-        # Only the Django tasks and the Lambdas may talk to Postgres.
+        # Only Django (web instance and one-off tasks) and the Lambdas may
+        # talk to Postgres. The rule description is immutable in EC2, so it
+        # keeps its Fargate-era wording rather than replacing the rule.
         self.db.connections.allow_from(
             network.app_sg, ec2.Port.tcp(5432), "Fargate tasks to Postgres"
         )
@@ -100,7 +102,7 @@ class DataStack(Stack):
         # CloudFront
         #   /            -> site bucket (OAC), index.html
         #   /media/*     -> media bucket (OAC), long cache
-        #   /api/*, /admin/*, /static/* -> ALB (Django), no cache; submit.html is static
+        #   /api/*, /admin/*, /static/* -> web instance (Django), no cache; submit.html is static
         #
         # NOTE on /media/*: CloudFront forwards the full URI path to S3, so an
         # object requested as https://<cf>/media/photos/x.jpg is fetched as key
@@ -146,17 +148,27 @@ class DataStack(Stack):
         media_origin = origins.S3BucketOrigin.with_origin_access_control(
             self.media_bucket
         )
-        # The ALB only has an HTTP listener and is only reachable from
-        # CloudFront's origin-facing IPs (see network.py). PRODUCTION TODO:
-        # add a 443 listener + ACM cert on the ALB and switch this to
-        # OriginProtocolPolicy.HTTPS_ONLY.
-        alb_origin = origins.HttpOrigin(
-            network.alb.load_balancer_dns_name,
-            protocol_policy=cloudfront.OriginProtocolPolicy.HTTP_ONLY,
-            read_timeout=Duration.seconds(60),
-        )
+        # Django listens on plain HTTP and is only reachable from CloudFront's
+        # origin-facing IPs (see network.py). PRODUCTION TODO: terminate TLS at
+        # the origin and switch this to OriginProtocolPolicy.HTTPS_ONLY.
+        if network.legacy_alb:
+            # Staged cutover: keep routing to the ALB until the web instance
+            # has been verified (infra/README.md, "Migrating off the ALB").
+            assert network.alb is not None
+            django_origin = origins.HttpOrigin(
+                network.alb.load_balancer_dns_name,
+                protocol_policy=cloudfront.OriginProtocolPolicy.HTTP_ONLY,
+                read_timeout=Duration.seconds(60),
+            )
+        else:
+            django_origin = origins.HttpOrigin(
+                network.web_origin_domain,
+                protocol_policy=cloudfront.OriginProtocolPolicy.HTTP_ONLY,
+                http_port=APP_PORT,
+                read_timeout=Duration.seconds(60),
+            )
         django_behavior = cloudfront.BehaviorOptions(
-            origin=alb_origin,
+            origin=django_origin,
             viewer_protocol_policy=cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
             allowed_methods=cloudfront.AllowedMethods.ALLOW_ALL,
             cached_methods=cloudfront.CachedMethods.CACHE_GET_HEAD,
