@@ -212,6 +212,14 @@ RETINA = {
     "CLOUDFRONT_DISTRIBUTION_ID": env("CLOUDFRONT_DISTRIBUTION_ID"),
     # If set, the admin "publish" action invokes this Lambda instead of publishing inline.
     "PUBLISH_FUNCTION_NAME": env("PUBLISH_FUNCTION_NAME"),
+    # SNS topic that gets one alert per accepted public report. Unset: no alerts.
+    "REPORT_TOPIC_ARN": env("REPORT_TOPIC_ARN"),
+    # Public origin for the admin links in those alerts, e.g. https://map.example.org.
+    # Unset: alerts carry no links.
+    "SITE_URL": env("SITE_URL", ""),
+    # Most alerts sent in any hour, so a flood of reports cannot flood inboxes.
+    # Reports past the limit are still stored. 0: no limit.
+    "REPORT_ALERT_MAX_PER_HOUR": int(env("REPORT_ALERT_MAX_PER_HOUR", "20")),
     # Bounding box used to reject obviously wrong submissions (greater New Orleans).
     "BBOX": (-90.30, 29.80, -89.60, 30.20),
 }

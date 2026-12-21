@@ -20,7 +20,8 @@ infra/      AWS CDK (Python): VPC, RDS PostGIS, S3, CloudFront, ALB, Fargate, La
    serial) is stripped before they reach storage. If the reporter gave no pin, GPS from the
    photo is used as the location hint before being discarded.
 2. An admin reviews it at `/admin/`, approves or rejects the camera and each photo.
-   Reporter contact and notes are never published.
+   Reporter contact and notes are never published. Reviewers get an alert for each
+   new report when `REPORT_TOPIC_ARN` is set (an SNS topic; see `infra/README.md`).
 3. `publish_geojson` (Lambda every 15 min, or the admin "Publish map data now" action) writes
    `data/cameras.geojson` of vetted cameras to S3. The map reads that file.
 4. `sync_traffic` (daily) upserts the City's traffic cameras from data.nola.gov.
@@ -103,7 +104,8 @@ Backend env vars (see `backend/.env.example` and `retina/settings/base.py`):
 `DATABASE_URL` or `DB_*` or `DATABASE_SECRET_ARN`; `DJANGO_SECRET_KEY`; `ALLOWED_HOSTS`;
 `CSRF_TRUSTED_ORIGINS`; `AWS_STORAGE_BUCKET_NAME` + `MEDIA_URL` + `MEDIA_DOMAIN` for S3 photos;
 `DATA_BUCKET`/`DATA_KEY`/`CLOUDFRONT_DISTRIBUTION_ID` or `PUBLISH_FUNCTION_NAME` for publishing;
-`PHOTO_MAX_EDGE`, `PHOTO_JPEG_QUALITY`, `MAX_PHOTOS_PER_REPORT`, `REPORT_THROTTLE_RATE`.
+`PHOTO_MAX_EDGE`, `PHOTO_JPEG_QUALITY`, `MAX_PHOTOS_PER_REPORT`, `REPORT_THROTTLE_RATE`;
+`REPORT_TOPIC_ARN` + `SITE_URL` + `REPORT_ALERT_MAX_PER_HOUR` for new-report alerts.
 
 Lambda env vars are listed in `lambdas/README.md`. Frontend settings are in `frontend/config.js`.
 

@@ -156,6 +156,49 @@ aws s3 sync ../frontend "s3://$SITE_BUCKET/" --exclude "data/*" --delete
 aws cloudfront create-invalidation --distribution-id "$DIST_ID" --paths "/*"
 ```
 
+## Report alerts
+
+`RetinaApp` creates an SNS topic, and Django publishes one message to it for
+every public report it accepts (`REPORT_TOPIC_ARN`, see
+`backend/cameras/notify.py`). To get those by email, list the addresses in
+`infra/deploy.local.json` and redeploy `RetinaApp`:
+
+```json
+"reportAlertEmails": "reviewer@example.org,second-reviewer@example.org"
+```
+
+SNS sends each address a confirmation email. Nothing is delivered to an
+address until its link is clicked. To subscribe without a deploy:
+
+```sh
+TOPIC=$(aws cloudformation describe-stacks --stack-name RetinaApp \
+  --query "Stacks[0].Outputs[?OutputKey=='ReportTopicArn'].OutputValue" --output text)
+aws sns subscribe --topic-arn "$TOPIC" --protocol email --notification-endpoint reviewer@example.org
+```
+
+Every SNS email ends with an unsubscribe link, and one click on it removes
+the address without telling anyone. A mail scanner that follows links, or a
+person an alert was forwarded to, can do that. Django still publishes without
+error, so check now and then that each address is still confirmed, and
+subscribe again any that are missing:
+
+```sh
+aws sns list-subscriptions-by-topic --topic-arn "$TOPIC" \
+  --query "Subscriptions[].[Endpoint,SubscriptionArn]" --output text
+```
+
+A confirmed address shows a full ARN; `PendingConfirmation` means its link
+was never clicked.
+
+At most `REPORT_ALERT_MAX_PER_HOUR` alerts (default 20) go out in an hour.
+The alert that reaches the limit says so, and later reports are stored but
+send nothing until the rate drops.
+
+An alert holds the camera type, the facial recognition flag, the photo count,
+the time and links to the admin. It holds nothing the submitter typed: the
+reporter's contact, the notes, the host business and the address stay in the
+database.
+
 ## Set the OSM token
 
 `RetinaJobs` creates the secret with a random placeholder. Put the real

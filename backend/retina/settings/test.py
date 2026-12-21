@@ -24,6 +24,9 @@ MEDIA_ROOT = BASE_DIR / "test-media"
 PASSWORD_HASHERS = ["django.contrib.auth.hashers.MD5PasswordHasher"]
 REST_FRAMEWORK["DEFAULT_THROTTLE_RATES"]["report"] = "1000/hour"  # noqa: F405
 RETINA["LOCAL_GEOJSON_PATH"] = str(BASE_DIR / "test-media" / "cameras.geojson")  # noqa: F405
+# The suite must never publish, whatever the shell that runs it exports.
+RETINA["REPORT_TOPIC_ARN"] = None  # noqa: F405
+RETINA["SITE_URL"] = ""  # noqa: F405
 
 # WhiteNoise warns when STATIC_ROOT does not exist; not needed under test.
 MIDDLEWARE = [m for m in MIDDLEWARE if "whitenoise" not in m]  # noqa: F405
