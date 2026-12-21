@@ -105,7 +105,7 @@ Backend env vars (see `backend/.env.example` and `retina/settings/base.py`):
 `CSRF_TRUSTED_ORIGINS`; `AWS_STORAGE_BUCKET_NAME` + `MEDIA_URL` + `MEDIA_DOMAIN` for S3 photos;
 `DATA_BUCKET`/`DATA_KEY`/`CLOUDFRONT_DISTRIBUTION_ID` or `PUBLISH_FUNCTION_NAME` for publishing;
 `PHOTO_MAX_EDGE`, `PHOTO_JPEG_QUALITY`, `MAX_PHOTOS_PER_REPORT`, `REPORT_THROTTLE_RATE`;
-`REPORT_TOPIC_ARN` + `SITE_URL` for new-report alerts.
+`REPORT_TOPIC_ARN` + `SITE_URL` + `REPORT_ALERT_MAX_PER_HOUR` for new-report alerts.
 
 Lambda env vars are listed in `lambdas/README.md`. Frontend settings are in `frontend/config.js`.
 

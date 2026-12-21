@@ -176,6 +176,24 @@ TOPIC=$(aws cloudformation describe-stacks --stack-name RetinaApp \
 aws sns subscribe --topic-arn "$TOPIC" --protocol email --notification-endpoint reviewer@example.org
 ```
 
+Every SNS email ends with an unsubscribe link, and one click on it removes
+the address without telling anyone. A mail scanner that follows links, or a
+person an alert was forwarded to, can do that. Django still publishes without
+error, so check now and then that each address is still confirmed, and
+subscribe again any that are missing:
+
+```sh
+aws sns list-subscriptions-by-topic --topic-arn "$TOPIC" \
+  --query "Subscriptions[].[Endpoint,SubscriptionArn]" --output text
+```
+
+A confirmed address shows a full ARN; `PendingConfirmation` means its link
+was never clicked.
+
+At most `REPORT_ALERT_MAX_PER_HOUR` alerts (default 20) go out in an hour.
+The alert that reaches the limit says so, and later reports are stored but
+send nothing until the rate drops.
+
 An alert holds the camera type, the facial recognition flag, the photo count,
 the time and links to the admin. It holds nothing the submitter typed: the
 reporter's contact, the notes, the host business and the address stay in the

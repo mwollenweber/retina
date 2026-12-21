@@ -1,10 +1,13 @@
 """Tests for the new-report reviewer alert (cameras/notify.py)."""
 
 import logging
+import threading
+from datetime import timedelta
 
 import pytest
 from botocore.exceptions import ClientError, EndpointConnectionError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.utils import timezone
 
 from cameras import notify
 from cameras.models import Camera, CameraStatus
@@ -42,10 +45,12 @@ class FakeSns:
     def __init__(self, error=None):
         self.calls = []
         self.regions = []
+        self.threads = []
         self.error = error
 
     def publish(self, **kwargs):
         self.calls.append(kwargs)
+        self.threads.append(threading.current_thread().name)
         if self.error:
             raise self.error
         return {"MessageId": "00000000-0000-0000-0000-000000000000"}
@@ -63,6 +68,8 @@ def sns(settings, monkeypatch):
         return fake
 
     monkeypatch.setattr(notify, "_client", client)
+    # Publish inline so a test can assert on the call as soon as the POST returns.
+    monkeypatch.setattr(notify, "_submit", lambda fn, *args: fn(*args))
     return fake
 
 
@@ -115,6 +122,7 @@ def test_no_alert_when_topic_unset(client, no_client):
     [
         ClientError({"Error": {"Code": "AuthorizationError", "Message": "denied"}}, "Publish"),
         EndpointConnectionError(endpoint_url="https://sns.us-east-1.amazonaws.com"),
+        RuntimeError("not a botocore error"),
     ],
 )
 def test_failed_alert_does_not_fail_the_report(client, sns, caplog, error):
@@ -126,7 +134,64 @@ def test_failed_alert_does_not_fail_the_report(client, sns, caplog, error):
     assert cam.status == CameraStatus.PENDING
     assert len(sns.calls) == 1
     assert f"report alert failed camera={cam.id}" in caplog.text
-    assert notify.report_received(cam) is False
+    assert notify._publish(TOPIC, "body", cam.id) is False
+
+
+@pytest.mark.django_db
+def test_failure_building_the_alert_does_not_fail_the_report(client, sns, caplog, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("database went away")
+
+    monkeypatch.setattr(notify, "build_message", boom)
+    with caplog.at_level(logging.ERROR, logger="cameras.notify"):
+        r = client.post(REPORTS, payload())
+    assert r.status_code == 201, r.content
+    assert sns.calls == []
+    assert f"report alert failed camera={r.json()['id']}" in caplog.text
+
+
+@pytest.mark.django_db
+def test_alert_is_published_off_the_request_thread(client, sns, monkeypatch):
+    monkeypatch.undo()  # drop the inline _submit, then put the fake client back
+    monkeypatch.setattr(notify, "_client", lambda region: sns)
+    r = client.post(REPORTS, payload())
+    assert r.status_code == 201, r.content
+    notify._executor.submit(lambda: None).result(timeout=5)  # wait for the worker to drain
+    assert len(sns.calls) == 1
+    assert sns.threads[0].startswith("report-alert")
+    assert sns.threads[0] != threading.current_thread().name
+
+
+@pytest.mark.django_db
+def test_alerts_stop_at_the_hourly_limit(client, sns, settings, caplog):
+    settings.RETINA = {**settings.RETINA, "REPORT_ALERT_MAX_PER_HOUR": 2}
+    with caplog.at_level(logging.WARNING, logger="cameras.notify"):
+        responses = [client.post(REPORTS, payload()) for _ in range(4)]
+    assert [r.status_code for r in responses] == [201] * 4
+    assert Camera.objects.count() == 4  # reports past the limit are still stored
+
+    assert len(sns.calls) == 2
+    assert "Hourly alert limit reached" not in sns.calls[0]["Message"]
+    assert "Hourly alert limit reached" in sns.calls[1]["Message"]
+    assert caplog.text.count("report alert suppressed") == 2
+
+
+@pytest.mark.django_db
+def test_old_reports_do_not_count_toward_the_limit(client, sns, settings):
+    settings.RETINA = {**settings.RETINA, "REPORT_ALERT_MAX_PER_HOUR": 1}
+    assert client.post(REPORTS, payload()).status_code == 201
+    Camera.objects.update(reported_at=timezone.now() - timedelta(hours=2))
+    assert client.post(REPORTS, payload()).status_code == 201
+    assert len(sns.calls) == 2
+
+
+@pytest.mark.django_db
+def test_zero_limit_means_no_limit(client, sns, settings):
+    settings.RETINA = {**settings.RETINA, "REPORT_ALERT_MAX_PER_HOUR": 0}
+    for _ in range(3):
+        assert client.post(REPORTS, payload()).status_code == 201
+    assert len(sns.calls) == 3
+    assert all("limit reached" not in c["Message"] for c in sns.calls)
 
 
 @pytest.mark.django_db
@@ -166,7 +231,10 @@ def test_region_comes_from_the_topic_arn(arn, region):
     assert notify._region_of(arn) == region
 
 
-def test_real_client_is_regional_and_cannot_hang():
+def test_real_client_is_regional_and_cannot_hang(monkeypatch):
+    # Dummy keys so botocore never reads the AWS profile of whoever runs the suite.
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
     notify._client.cache_clear()
     try:
         sns_client = notify._client("us-west-2")

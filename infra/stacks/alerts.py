@@ -23,15 +23,15 @@ class ReportAlerts(Construct):
         scope: Construct,
         construct_id: str,
         *,
-        emails: str | None = None,
+        emails: str | list[str] | None = None,
     ) -> None:
         """Create the topic and subscribe each address.
 
         Args:
             scope: The stack that owns the topic.
             construct_id: Construct id within that stack.
-            emails: Comma-separated addresses to subscribe, or None for no
-                subscribers. Each one receives a confirmation email from SNS
+            emails: Addresses to subscribe, as a comma-separated string or
+                a list, or None for no subscribers. Each one receives a confirmation email from SNS
                 and gets no alerts until its link is clicked.
         """
         super().__init__(scope, construct_id)
@@ -43,7 +43,10 @@ class ReportAlerts(Construct):
             display_name="Retina reports",
             enforce_ssl=True,
         )
-        self.emails: list[str] = [e.strip() for e in (emails or "").split(",") if e.strip()]
+        # deploy.local.json is JSON, so accept an array as well as "a,b".
+        if isinstance(emails, str):
+            emails = emails.split(",")
+        self.emails: list[str] = [e.strip() for e in (emails or []) if e.strip()]
         for address in self.emails:
             self.topic.add_subscription(subscriptions.EmailSubscription(address))
 
