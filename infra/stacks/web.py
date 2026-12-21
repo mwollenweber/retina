@@ -17,6 +17,7 @@ from aws_cdk import aws_logs as logs
 from aws_cdk import aws_secretsmanager as secretsmanager
 from constructs import Construct
 
+from .alerts import ReportAlerts
 from .data import DATA_KEY, DataStack
 from .jobs import JobsStack
 from .network import APP_PORT, NetworkStack
@@ -40,6 +41,11 @@ class AppStack(Stack):
     ) -> None:
         super().__init__(scope, construct_id, **kwargs)
         vpc = network.vpc
+
+        # One SNS message per accepted public report -- see alerts.py.
+        alerts = ReportAlerts(
+            self, "ReportAlerts", emails=self.node.try_get_context("reportAlertEmails")
+        )
 
         # ------------------------------------------------------------------
         # Cluster + image
@@ -120,6 +126,9 @@ class AppStack(Stack):
             "ALLOWED_HOSTS": ",".join(allowed_hosts),
             "CSRF_TRUSTED_ORIGINS": ",".join(csrf_origins),
             "PUBLISH_FUNCTION_NAME": jobs.publish_fn.function_name,
+            "REPORT_TOPIC_ARN": alerts.topic.topic_arn,
+            # Origin for the admin links in report alerts.
+            "SITE_URL": f"https://{public_domain}",
             "PORT": str(APP_PORT),
         }
         secrets = {
@@ -173,6 +182,8 @@ class AppStack(Stack):
                 ],
             )
         )
+        # Django publishes the new-report alert itself -- see alerts.py.
+        alerts.grant_publish(task_role)
 
         # ------------------------------------------------------------------
         # Service

@@ -9,6 +9,7 @@ from rest_framework.views import APIView
 
 from .geojson import build_feature_collection, camera_to_feature, vetted_queryset
 from .models import CameraType
+from .notify import report_received
 from .serializers import ReportSerializer
 
 log = logging.getLogger(__name__)
@@ -73,7 +74,8 @@ class ReportCreate(APIView):
     POST /api/reports/  (multipart or JSON)
     Creates a PENDING camera plus pending photos. Nothing is public until an
     admin vets it. No auth, so no CSRF; abuse is limited by throttling, the
-    honeypot field, the bbox check, and image re-encoding.
+    honeypot field, the bbox check, and image re-encoding. Each accepted
+    report also alerts reviewers when REPORT_TOPIC_ARN is set (notify.py).
     """
 
     authentication_classes = []
@@ -85,6 +87,7 @@ class ReportCreate(APIView):
         ser.is_valid(raise_exception=True)
         cam = ser.save()
         log.info("report received camera=%s photos=%d", cam.id, cam.photos.count())
+        report_received(cam)
         return Response(
             {"id": str(cam.id), "status": cam.status, "photos": cam.photos.count()},
             status=status.HTTP_201_CREATED,
